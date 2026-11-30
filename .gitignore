@@ -1,0 +1,88 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# IDE & AI Assistant
+.vscode/
+.idea/
+.ai/
+*[Cc]laude*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+data/tokens.json
+
+# Database journal & temp files
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
+
+# Logs
+*.log
+logs/
+
+# Cache
+.cache/
+.pytest_cache/
+
+# Generated files & snapshots
+data/cache/
+data/logs/
+data/snapshots/
+snapshots/
+evidence/
+
+# Training / eval runs
+runs/
+
+# Uploaded / temporary videos
+uploads/
+videos/
+*.mp4
+*.avi
+*.mov
+*.mkv
+data/videos/*
+!data/videos/.gitkeep
+
+# Generated reports & exports
+reports/generated/
+data/exports/*
+!data/exports/.gitkeep
+data/reports/*.pdf
+data/backups/
+*.xlsx
+
+# AI model backups
+duckai_package/*backup*.pt
+models/*.onnx
+models/*.pth
+
+# Build
+build/
+dist/
+*.spec
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Temporary / Lock / Archive files
+~$*
+*.zip
+
+# Excluded project folders
+docs/
+scratch/
+duck_cv_project/
