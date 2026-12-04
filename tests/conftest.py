@@ -36,8 +36,10 @@ def isolated_database(monkeypatch, tmp_path):
     # Token đăng nhập, cài đặt, ảnh bằng chứng và log của người dùng không bị test ghi đè
     import app.sync.token_manager as token_manager
     import app.services.settings_service as settings_service
+    import app.services.clip_service as clip_service
     monkeypatch.setattr(token_manager, "TOKEN_STORAGE_FILE", tmp_path / "tokens.json")
     monkeypatch.setattr(settings_service, "SETTINGS_FILE", tmp_path / "app_settings.json")
+    monkeypatch.setattr(clip_service, "CLIPS_DIR", tmp_path / "clips")
 
     from app.database.connection import init_database
     init_database()

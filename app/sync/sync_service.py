@@ -28,6 +28,7 @@ from app.database.models import (
     Vaccination, AIAnalysisSession, AIDetectionResult, AIAlert, Notification, SyncDeletion
 )
 from app.repositories.base_repository import BaseRepository
+from app.services.auth_service import DEMO_SEED_PASSWORDS, DEMO_WEB_PASSWORD
 from app.sync.api_client import APIClient, AuthRequiredError
 from app.sync.schema_mapper import serialize_model, ENDPOINT_MAP, apply_remote_to_local
 
@@ -40,6 +41,21 @@ SYNC_MODELS = [
     Disease, VeterinaryRecord, Vaccination,
     AIAnalysisSession, AIDetectionResult, AIAlert, Notification
 ]
+
+MAX_BACKOFF_SECONDS = 600
+
+
+def _is_duplicate_error(resp) -> bool:
+    """Server từ chối tạo mới vì bản ghi đã có sẵn (không tính lỗi "không tồn tại")."""
+    try:
+        body = resp.json()
+        detail = str(body.get("detail", "")) if isinstance(body, dict) else resp.text
+    except ValueError:
+        detail = resp.text
+    detail = detail.lower()
+    if any(k in detail for k in ("không tồn tại", "khong ton tai", "chưa tồn tại", "not exist")):
+        return False
+    return any(k in detail for k in ("tồn tại", "ton tai", "exists", "already", "duplicate"))
 
 
 @contextmanager
@@ -64,6 +80,7 @@ class SyncWorker(QThread):
         self.api_client = APIClient()
         self._running = True
         self._backoff_delay = interval
+        self._failures = 0
         self.current_state = "IDLE"
         self._last_pull_time: dict[str, str] = {}
         self._wake = threading.Event()
@@ -74,8 +91,15 @@ class SyncWorker(QThread):
 
     def wake(self):
         """Bỏ qua thời gian chờ còn lại và đồng bộ ngay."""
+        self._failures = 0
         self._backoff_delay = self.interval
         self._wake.set()
+
+    def retry_delay(self, failures: int) -> int:
+        """Thời gian chờ sau ``failures`` lần lỗi mạng liên tiếp: 30, 60, 120... tối đa 10 phút."""
+        if failures <= 1:
+            return self.interval
+        return min(self.interval * 2 ** min(failures - 1, 10), max(MAX_BACKOFF_SECONDS, self.interval))
 
     def run(self):
         logger.info("SyncWorker started (interval=%ss, enabled=%s)", self.interval, self.enabled)
@@ -92,8 +116,7 @@ class SyncWorker(QThread):
                 continue
 
             try:
-                self.perform_sync_cycle()
-                self._backoff_delay = self.interval  # Reset backoff on success
+                self._record_cycle(self.perform_sync_cycle())
             except AuthRequiredError:
                 logger.warning("Sync paused: Authentication required.")
                 self.current_state = "AUTH_ERROR"
@@ -101,16 +124,20 @@ class SyncWorker(QThread):
                 self.auth_failed.emit()
                 self.msleep(10000)
             except Exception as e:
+                self._record_cycle(False)
                 logger.warning("Sync iteration error: %s. Applying backoff %ss", e, self._backoff_delay)
                 self.current_state = "OFFLINE"
                 pending, conflicts = self.count_pending_and_conflicts()
                 self.sync_status_changed.emit("OFFLINE", str(e), pending, conflicts)
-                self._backoff_delay = min(self._backoff_delay * 2, 600)  # Max 10 mins
 
             # Chờ tới chu kỳ kế tiếp; wake()/stop() đánh thức ngay
             if self._running:
                 self._wake.wait(self._backoff_delay)
                 self._wake.clear()
+
+    def _record_cycle(self, reached_server: bool) -> None:
+        self._failures = 0 if reached_server else self._failures + 1
+        self._backoff_delay = self.retry_delay(self._failures)
 
     def count_pending_and_conflicts(self) -> tuple[int, int]:
         total_pending = 0
@@ -134,11 +161,11 @@ class SyncWorker(QThread):
                     logger.info("Auto-authenticated sync session for user=%s", u)
                     return True
                 except Exception as ex:
-                    # If primary saved credentials failed, try default web server fallback password123
-                    if p != "password123":
+                    # Tài khoản demo (đúng mật khẩu seed) dùng mật khẩu riêng trên server web
+                    if p == DEMO_SEED_PASSWORDS.get(u.lower()):
                         try:
-                            self.api_client.login(u, "password123")
-                            self.api_client.token_manager.save_credentials(u, "password123")
+                            self.api_client.login(u, DEMO_WEB_PASSWORD)
+                            self.api_client.token_manager.save_credentials(u, DEMO_WEB_PASSWORD)
                             logger.info("Auto-authenticated sync session with fallback web credentials for user=%s", u)
                             return True
                         except Exception:
@@ -147,12 +174,13 @@ class SyncWorker(QThread):
             return False
         return True
 
-    def perform_sync_cycle(self):
+    def perform_sync_cycle(self) -> bool:
+        """Chạy một chu kỳ đẩy/kéo. Trả về False khi không liên lạc được server."""
         health = self.api_client.check_health()
         if not health["online"]:
             pending, conflicts = self.count_pending_and_conflicts()
             self.sync_status_changed.emit("OFFLINE", "Mất kết nối API", pending, conflicts)
-            return
+            return False
 
         if not self._ensure_authenticated():
             pending, conflicts = self.count_pending_and_conflicts()
@@ -185,6 +213,7 @@ class SyncWorker(QThread):
             self.sync_status_changed.emit("SYNCING", f"{pending_after} thay đổi chờ đồng bộ", pending_after, 0)
         else:
             self.sync_status_changed.emit("SYNCED", "Đã đồng bộ với server", 0, 0)
+        return True
 
     def _call_endpoint_candidates(self, method: str, candidates: list[str], payload: dict | None = None,
                                   remote_id: int | None = None, params: dict | None = None):
@@ -214,7 +243,7 @@ class SyncWorker(QThread):
                     resp = self.api_client.request(method, url_path, params=params, timeout=30)
 
                 last_resp = resp
-                if resp and resp.status_code != 404:
+                if resp is not None and resp.status_code != 404:
                     return resp, cand_path
             except AuthRequiredError:
                 raise
@@ -294,7 +323,7 @@ class SyncWorker(QThread):
                         p["session_id"] = target_sess_id
                     try:
                         resp = self.api_client.request("POST", f"ai/sessions/{target_sess_id}/detections", json=rec_payloads, timeout=30)
-                        if resp and resp.status_code in (200, 201, 404, 400, 422):
+                        if resp is not None and resp.status_code in (200, 201):
                             with sync_session() as session:
                                 r_repo = BaseRepository()
                                 r_repo.model = AIDetectionResult
@@ -303,6 +332,9 @@ class SyncWorker(QThread):
                                     if rec:
                                         r_repo.mark_synced(session, rec)
                             logger.info("Pushed %s AIDetectionResults batch for session_id=%s", len(local_ids), target_sess_id)
+                        elif resp is not None:
+                            logger.warning("Server rejected AIDetectionResult batch session=%s (HTTP %s), kept PENDING",
+                                           sess_id, resp.status_code)
                     except AuthRequiredError:
                         raise
                     except Exception as e:
@@ -321,7 +353,7 @@ class SyncWorker(QThread):
                                     r_repo.mark_synced(session, rec)
                         else:
                             resp = self.api_client.request("PUT", f"ai/alerts/{rem_id}/status", json=payload, timeout=30)
-                            if resp and resp.status_code in (200, 204):
+                            if resp is not None and resp.status_code in (200, 204):
                                 with sync_session() as session:
                                     r_repo = BaseRepository()
                                     r_repo.model = AIAlert
@@ -337,57 +369,62 @@ class SyncWorker(QThread):
             for lid, rem_id, payload in pending_items:
                 try:
                     if rem_id is None:
-                        resp, _ = self._call_endpoint_candidates("POST", candidates, payload=payload)
-                        is_dup = False
-                        if resp and resp.status_code in (400, 409, 422):
-                            try:
-                                res_json = resp.json()
-                                detail_str = str(res_json.get("detail", "")) if isinstance(res_json, dict) else resp.text
-                            except Exception:
-                                detail_str = resp.text if resp else ""
-                            if any(kw in detail_str.lower() for kw in ("tồn tại", "ton tai", "exists", "already", "t\u1ed3n t\u1ea1i", "duplicate")):
-                                is_dup = True
-
-                        if resp and resp.status_code in (200, 201):
-                            res_json = resp.json()
-                            remote_id = res_json.get("id") or res_json.get("remote_id")
-                            with sync_session() as session:
-                                r_repo = BaseRepository()
-                                r_repo.model = model_cls
-                                rec = session.get(model_cls, lid)
-                                if rec:
-                                    r_repo.mark_synced(session, rec, remote_id=remote_id)
-                            logger.info("Pushed NEW %s (local_id=%s -> remote_id=%s)", model_cls.__name__, lid, remote_id)
-                        elif is_dup or (resp and resp.status_code in (400, 409)):
-                            with sync_session() as session:
-                                r_repo = BaseRepository()
-                                r_repo.model = model_cls
-                                rec = session.get(model_cls, lid)
-                                if rec:
-                                    r_repo.mark_synced(session, rec)
-                            logger.info("Record %s local_id=%s already exists on server, marked SYNCED", model_cls.__name__, lid)
+                        self._push_new(model_cls, lid, candidates, payload)
                     else:
-                        resp, _ = self._call_endpoint_candidates("PUT", candidates, payload=payload, remote_id=rem_id)
-                        if resp and resp.status_code in (200, 204):
-                            with sync_session() as session:
-                                r_repo = BaseRepository()
-                                r_repo.model = model_cls
-                                rec = session.get(model_cls, lid)
-                                if rec:
-                                    r_repo.mark_synced(session, rec)
-                            logger.info("Pushed UPDATE %s (remote_id=%s)", model_cls.__name__, rem_id)
-                        elif resp and resp.status_code == 409:
-                            with sync_session() as session:
-                                r_repo = BaseRepository()
-                                r_repo.model = model_cls
-                                rec = session.get(model_cls, lid)
-                                if rec:
-                                    r_repo.mark_conflict(session, rec)
-                            self.conflict_occurred.emit(model_cls.__name__, lid)
+                        self._push_update(model_cls, lid, rem_id, candidates, payload)
                 except AuthRequiredError:
                     raise
                 except Exception as e:
                     logger.warning("Error pushing record %s id=%s: %s", model_cls.__name__, lid, e)
+
+    def _set_sync_state(self, model_cls, local_id: int, conflict: bool = False,
+                        remote_id: int | None = None) -> None:
+        with sync_session() as session:
+            repo = BaseRepository()
+            repo.model = model_cls
+            record = session.get(model_cls, local_id)
+            if record is None:
+                return
+            if conflict:
+                repo.mark_conflict(session, record)
+            else:
+                repo.mark_synced(session, record, remote_id=remote_id)
+        if conflict:
+            self.conflict_occurred.emit(model_cls.__name__, local_id)
+
+    def _push_new(self, model_cls, local_id: int, candidates: list[str], payload: dict) -> None:
+        resp, _ = self._call_endpoint_candidates("POST", candidates, payload=payload)
+        if resp is None:
+            return  # lỗi mạng: giữ PENDING, chu kỳ sau đẩy lại
+        name = model_cls.__name__
+        if resp.status_code in (200, 201):
+            body = resp.json()
+            remote_id = body.get("id") or body.get("remote_id")
+            self._set_sync_state(model_cls, local_id, remote_id=remote_id)
+            logger.info("Pushed NEW %s (local_id=%s -> remote_id=%s)", name, local_id, remote_id)
+        elif resp.status_code in (400, 409, 422) and _is_duplicate_error(resp):
+            self._set_sync_state(model_cls, local_id)
+            logger.info("Record %s local_id=%s already exists on server, marked SYNCED", name, local_id)
+        elif resp.status_code == 409:
+            self._set_sync_state(model_cls, local_id, conflict=True)
+        else:
+            # Không đánh dấu SYNCED khi server từ chối, nếu không dữ liệu sẽ mất lặng lẽ
+            logger.warning("Server rejected new %s local_id=%s (HTTP %s), kept PENDING: %s",
+                           name, local_id, resp.status_code, resp.text[:200])
+
+    def _push_update(self, model_cls, local_id: int, remote_id: int,
+                     candidates: list[str], payload: dict) -> None:
+        resp, _ = self._call_endpoint_candidates("PUT", candidates, payload=payload, remote_id=remote_id)
+        if resp is None:
+            return
+        if resp.status_code in (200, 204):
+            self._set_sync_state(model_cls, local_id)
+            logger.info("Pushed UPDATE %s (remote_id=%s)", model_cls.__name__, remote_id)
+        elif resp.status_code == 409:
+            self._set_sync_state(model_cls, local_id, conflict=True)
+        else:
+            logger.warning("Server rejected update %s remote_id=%s (HTTP %s), kept PENDING: %s",
+                           model_cls.__name__, remote_id, resp.status_code, resp.text[:200])
 
     def pull_remote_updates(self):
         for model_cls in SYNC_MODELS:

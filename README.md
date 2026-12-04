@@ -51,7 +51,7 @@ python main.py
 
 Lần chạy đầu tiên, hệ thống sẽ **tự động**:
 - Tạo file database SQLite tại `data/database/wild_duck_farm.db`
-- Tạo toàn bộ bảng (16 bảng nghiệp vụ)
+- Tạo toàn bộ 18 bảng (17 bảng nghiệp vụ + `sync_deletions` của bộ đồng bộ)
 - Seed dữ liệu mẫu: 3 chuồng, 3 đàn, vật tư kho, bệnh án, lịch tiêm, sản
   lượng 14 ngày — để Dashboard không bị trống ngay lần đầu chạy.
 
@@ -66,7 +66,8 @@ Không cần tự tạo database bằng tay.
 | vet       | vet123      | Bác sĩ thú y          |
 | staff     | staff123    | Nhân viên             |
 
-Mật khẩu được hash bằng bcrypt (passlib), hỗ trợ xác thực trực tiếp qua Web API hoặc offline fallback.
+Mật khẩu được hash bằng bcrypt (dùng trực tiếp thư viện `bcrypt`), hỗ trợ xác thực qua Web API hoặc ngoại tuyến.
+Mật khẩu lưu để tự đăng nhập lại khi đồng bộ được mã hóa bằng Windows DPAPI trong `data/tokens.json`.
 
 ---
 
@@ -76,9 +77,9 @@ Mật khẩu được hash bằng bcrypt (passlib), hỗ trợ xác thực trự
   - Đảm bảo tính năng **Offline-First**: giúp nông dân/kỹ sư sử dụng ứng dụng mượt mà, ghi nhận dữ liệu tức thì ngay cả khi mất kết nối Internet hoặc máy chủ web bảo trì.
 - **Central Storage (Máy chủ Web Cloud)**: **PostgreSQL Cloud (Neon DB)**.
   - Lưu trữ tập trung cho toàn hệ thống, kết nối qua Web REST API (`https://duckcare.onrender.com/api/v1`).
-- **Đồng bộ dữ liệu (Sync Engine)**: Tự động đồng bộ 2 chiều (Push & Pull) giữa SQLite local và PostgreSQL Cloud qua `SyncWorker` (chạy ngầm định kỳ 30s) với cơ chế giải quyết xung đột Last-Write-Wins.
+- **Đồng bộ dữ liệu (Sync Engine)**: Tự động đồng bộ 2 chiều (Push & Pull) giữa SQLite local và PostgreSQL Cloud qua `SyncWorker` (chạy ngầm định kỳ 30s) với cơ chế Last-Write-Wins, đánh dấu CONFLICT khi server trả 409 để người dùng chọn bản giữ lại; mất mạng thì giãn chu kỳ 30s, 60s, 120s… tối đa 10 phút.
 - **ORM**: **SQLAlchemy 2.0** (declarative style, type-annotated `Mapped[...]`).
-- **16 bảng nghiệp vụ**: `users`, `roles`, `barns`, `flocks`, `flock_events`, `production_records`, `inventory_categories`, `inventory_items`, `inventory_transactions`, `diseases`, `veterinary_records`, `vaccinations`, `ai_analysis_sessions`, `ai_detection_results`, `ai_alerts`, `notifications` (đầy đủ các cột đồng bộ `sync_status`, `last_modified_at`, `remote_id`).
+- **18 bảng**: `users`, `roles`, `barns`, `cameras`, `flocks`, `flock_events`, `production_records`, `inventory_categories`, `inventory_items`, `inventory_transactions`, `diseases`, `veterinary_records`, `vaccinations`, `ai_analysis_sessions`, `ai_detection_results`, `ai_alerts`, `notifications` (có các cột đồng bộ `sync_status`, `last_modified_at`, `remote_id`) và `sync_deletions` (ghi nhận bản ghi đã xóa để đẩy lên server).
 
 ---
 
@@ -104,19 +105,19 @@ wild_duck_farm/
 ├── requirements.txt
 ├── .env                  Cấu hình API_BASE_URL, đồng bộ
 ├── duckai_package/       Gói Computer Vision độc lập & tích hợp
-│   ├── best.pt           Weights mô hình YOLOv8n (Run A: classes thân, chân)
-│   ├── duck_tracker.py   Bộ theo dõi đa đối tượng BoT-SORT
-│   ├── duck_classifier.py Bộ phân loại hành vi bất thường / lật ngửa theo thời gian
-│   ├── duck_botsort.yaml Cấu hình tham số BoT-SORT
+│   ├── best.pt           Weights mô hình YOLOv8n (Run A: classes chân, thân)
+│   ├── duck_detector.py  Phân tích cả video (detect + BoT-SORT + luật thời gian)
+│   ├── tools/            flip_geometry.py (luật hình học), công cụ train/đánh giá
+│   ├── configs/          duck_botsort.yaml, dataset_split.yaml, luật hành vi
 │   ├── demo.py           Script CLI chạy phân tích video độc lập
-│   └── BASELINE_14_CLIPS.md Báo cáo đánh giá hiệu năng trên 14 clip thực tế
+│   └── BASELINE_14_CLIPS.md Báo cáo đánh giá trên 14 clip thực tế
 ├── app/
 │   ├── config/          settings.py, constants.py (design system, roles, enums)
 │   ├── database/        connection.py, base.py, seed.py, models/
 │   ├── repositories/    1 file / aggregate (barn, flock, inventory, ...)
 │   ├── services/        business logic (auth, flock, inventory, ai, report, ...)
-│   ├── sync/            sync_service.py, api_client.py, tokens.py (Offline-First sync)
-│   ├── ai/              ai_service.py (RealAIService), overlay_drawer.py, video_processor.py
+│   ├── sync/            sync_service.py, api_client.py, token_manager.py, conflict_service.py
+│   ├── ai/              ai_service.py, live_detector.py, stream_monitor.py, video_processor.py
 │   ├── ui/
 │   │   ├── login_window.py, main_window.py
 │   │   ├── dashboard/ flocks/ barns/ inventory/ veterinary/
@@ -143,7 +144,7 @@ wild_duck_farm/
 - ✅ **Bệnh án & Tiêm phòng**: Quản lý bệnh án 2 bệnh mục tiêu (Lật ngửa, Tụ huyết trùng), lập lịch tiêm phòng và cảnh báo quá hạn.
 - ✅ **Tích hợp Model AI Computer Vision thật**:
   - Tích hợp model **YOLOv8n** (`duckai_package/best.pt`) nhận diện bộ phận vịt (`than`, `chan`).
-  - Tích hợp tracker **BoT-SORT** (`duck_botsort.yaml`) gán ID liên tục cho từng cá thể vịt qua các khung hình.
+  - Tích hợp tracker **BoT-SORT** (`duckai_package/configs/duck_botsort.yaml`) gán ID liên tục cho từng cá thể vịt qua các khung hình.
   - Bộ phân loại lật ngửa (`DuckCVDetector` + `duckai_package/tools/flip_geometry.py`) phân tích hình học vị trí chân/thân (chân cao hơn thân, chân dang 2 bên thân, chân đè lên thân) và cửa sổ thời gian 30 khung (nghi vấn ≥ 1,0s, cảnh báo đỏ ≥ 2,5s). Ngưỡng 30s/40s chỉ thuộc nhánh *tách đàn/bất động* thử nghiệm trong `duckai_package`, chưa tích hợp vào ứng dụng.
   - Trực quan hóa Bounding Box (`draw_duck_overlay`): Vẽ khung nhận diện, ID, độ tin cậy và màu viền (Xanh `#2E7D32` = Khỏe mạnh, Đỏ `#D32F2F` = Bất thường/Lật ngửa).
   - 2 hình thức ghi nhận: Phân tích tệp video thực tế và quay trực tiếp từ Webcam.
@@ -153,6 +154,7 @@ wild_duck_farm/
 - ✅ **Phiếu chẩn đoán AI (PDF)**: thông tin phiên, đàn/chuồng, các đợt cảnh báo, ảnh bằng chứng trích từ video và phần ký xác nhận của bác sĩ thú y.
 - ✅ **Giám sát trực tiếp bằng model thật**: camera có video mô phỏng được nhận diện trong luồng nền; cảnh báo sau ≥ 5 khung liên tiếp, lưu ảnh bằng chứng và thông báo đỏ.
 - ✅ **Trung tâm cảnh báo**: bấm vào cảnh báo để xem chi tiết và ảnh bằng chứng.
+- ✅ **Phát lại clip từng cá thể**: bấm đúp một dòng trong bảng theo dõi trực tiếp, hoặc mở "Xem chi tiết theo cá thể" rồi bấm đúp, để xem lại đoạn clip của riêng cá thể đó (thêm 2 giây trước và sau, mặc định chậm 0,5x, phóng to được). Khung chân, trục thân và 5 tín hiệu lật ngửa đang kích hoạt được hiển thị theo từng khung hình; từ đó mở bệnh án thú y điền sẵn (nhân viên chỉ được xem). Dữ liệu quỹ đạo lưu tại `data/videos/clips/`; cần còn tệp video gốc để phát lại.
 - ✅ **Bảo mật & vận hành**: tự đổi mật khẩu, nhật ký thao tác (quản trị/quản lý), sao lưu cơ sở dữ liệu SQLite.
 - ✅ **Cài đặt & Quản lý người dùng**: Đổi thông tin trang trại, cấu hình theme, CRUD tài khoản.
 
@@ -165,7 +167,7 @@ pip install pytest
 pytest -v
 ```
 
-Bộ test (`tests/` và `duckai_package/tests/`) kiểm tra database, đăng nhập, phân quyền, kho, đàn/chuồng, đồng bộ offline, hợp đồng AI, luật hình học lật ngửa, xuất PDF, sao lưu và các lỗi hồi quy. Test chạy trên database tạm và không kết nối server thật.
+Bộ test (`tests/` và `duckai_package/tests/`) kiểm tra database, đăng nhập, phân quyền, kho, đàn/chuồng, đồng bộ offline, hợp đồng AI, luật hình học lật ngửa, phát lại clip từng cá thể, xuất PDF, sao lưu và các lỗi hồi quy. Test chạy trên database tạm và không kết nối server thật.
 
 ---
 
@@ -184,18 +186,20 @@ Stage 1: YOLOv8 Object Detection (duckai_package/best.pt)
        ↓
 Stage 2: Multi-Object Tracking (BoT-SORT)
        ├── Gán Track ID ổn định cho từng cá thể vịt qua các frame
-       └── Sử dụng cấu hình tối ưu duckai_package/duck_botsort.yaml
+       └── Sử dụng cấu hình duckai_package/configs/duck_botsort.yaml
        ↓
 Stage 3: Spatial Feature Extraction (Hình học không gian)
-       └── Tính toán vị trí tương đối giữa chân và thân (flip_geometry.py), đúng 1 trong 4 luật là nghi lật ngửa:
+       └── Tính toán vị trí tương đối giữa chân và thân (flip_geometry.py), đúng ít nhất 1 trong 5 luật là nghi lật ngửa:
            y_rule  : box chân nằm ở phía TRÊN thân (nhìn nghiêng)
            span    : 2 chân dang rất rộng (>= 1.15 bề ngang thân)
            flank   : 2 box chân nằm 2 BÊN thân (nhìn từ trên, vịt ngửa bụng)
            overlap : >= 2 box chân ĐÈ lên box thân
+           protrude: >= 2 chân lòi hẳn ra ngoài mép bên của thân dọc/vuông
        ↓
 Stage 4: Temporal Behavior Classifier (Quy tắc thời gian)
        ├── Theo dõi thời gian lật ngửa tích lũy theo từng Track ID
-       ├── Cửa sổ trượt 30 khung, tỷ lệ khung lật ngửa >= 70%, vịt bất động (move_ratio < 0.35)
+       ├── Cửa sổ trượt 30 khung (phân tích cả video lấy mẫu 5 FPS: cửa sổ ~1,5 giây),
+       │   tỷ lệ khung lật ngửa >= 70%, vịt bất động (move_ratio < 0.35)
        ├── Ngưỡng nghi vấn: Tích lũy >= 1,0 giây (Trạng thái SUSPECT - cam)
        └── Ngưỡng báo động: Tích lũy >= 2,5 giây (Trạng thái ALERT - đỏ)
        ↓
@@ -226,12 +230,14 @@ Stage 6: Automated Veterinary Workflow
 Bạn có thể chạy thử pipeline AI độc lập mà không cần khởi động toàn bộ giao diện:
 
 ```bash
-# Phân tích một clip và xuất video kết quả có vẽ bounding box:
-python duckai_package/demo.py --video data/videos/sample_duck.mp4 --output data/videos/output_tracked.mp4
+# Chạy demo trên một clip (bỏ --video để chọn tệp bằng hộp thoại):
+python duckai_package/demo.py --mode lat-ngua --video duong_dan_video.mp4
 
-# Xem chi tiết đánh giá độ chính xác trên 14 clip mẫu:
-# Tham khảo tệp duckai_package/BASELINE_14_CLIPS.md
+# Xem đánh giá trên 14 clip mẫu: duckai_package/BASELINE_14_CLIPS.md
 ```
+
+`demo.py` chạy mô hình và luật của gói demo độc lập (`duckai_package/models/`, `legacy/`),
+khác với `best.pt` + luật hình học mà ứng dụng đang dùng.
 
 ---
 
@@ -262,7 +268,7 @@ SYNC_INTERVAL_SECONDS=30
 ```
 
 - Để thử nghiệm trên máy cục bộ: trỏ `API_BASE_URL=http://localhost:8000/api/v1`.
-- Để trỏ tới máy chủ cloud (Render/AWS): trỏ `API_BASE_URL=https://duckcare-api.onrender.com/api/v1`.
+- Để trỏ tới máy chủ cloud (Render/AWS): trỏ `API_BASE_URL=https://duckcare.onrender.com/api/v1`.
 
 Khi ứng dụng khởi động, log sẽ hiển thị rõ ràng:
 - `Đã kết nối API tại http://localhost:8000/api/v1, database backend: PostgreSQL Cloud @ Neon Postgres`

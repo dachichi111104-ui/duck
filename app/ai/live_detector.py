@@ -324,7 +324,9 @@ class DuckCVDetector:
                 "num_chans": len(chans),
                 "flip_reason": flip_reason,
                 "orientation": verdict.orientation,
-                "flipped_now": bool(is_flipped_frame)
+                "flipped_now": bool(is_flipped_frame),
+                "box": list(body_xyxy),
+                "legs": [list(leg) for leg in leg_xyxy],
             })
 
             # 5. Vẽ Bounding Box & Badge lên khung hình với kích thước thích ứng độ phân giải

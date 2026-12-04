@@ -40,7 +40,7 @@ def analyze_video(
     model_path,
     conf=0.30,
     margin=0.25,
-    ratio=0.75,
+    ratio=0.70,
     window=30,
     move_thresh=0.35,
     span_ratio=1.15,
@@ -88,6 +88,7 @@ def analyze_video(
     alert_miss_counts = defaultdict(int)  # track_id -> số frame liên tiếp bị che khuất chân
     closed_alerts = []  # danh sách các đợt đã kết thúc
     track_confs = defaultdict(list)  # track_id -> độ tin cậy box thân qua các khung
+    track_log = defaultdict(list)  # track_id -> khung bao + tín hiệu từng khung, dùng để phát lại clip
     max_ducks_in_frame = 0
 
     frame_idx = 0
@@ -210,6 +211,14 @@ def analyze_video(
                         alert_miss_counts.pop(tid, None)
                         closed_alerts.append(_make_alert(tid, start_f, frame_idx - stride, fps, boxes_list))
 
+            track_log[tid].append({
+                "f": frame_idx,
+                "box": [x1, y1, x2, y2],
+                "reason": verdict.reason,
+                "orient": verdict.orientation,
+                "legs": [[c[1], c[2], c[3], c[4]] for c in my_chans],
+            })
+
         # Đóng các đợt cảnh báo của track đã biến mất hoàn toàn khỏi frame (bị mất track hẳn)
         for tid in list(open_alerts.keys()):
             if tid not in active_ids_this_frame:
@@ -272,9 +281,11 @@ def analyze_video(
         for i, m in enumerate(merged_alerts, start=1):
             m["individual_index"] = i
 
+    pad_frames = int(fps * 2.0)
     for alert in merged_alerts:
         confs = [c for t in alert.get("merged_track_ids", [alert["track_id"]]) for c in track_confs.get(t, [])]
         alert["confidence"] = round(float(np.mean(confs)), 4) if confs else None
+        alert["trajectory"] = _alert_trajectory(alert, track_log, pad_frames)
     all_confs = [c for values in track_confs.values() for c in values]
 
     return {
@@ -287,6 +298,23 @@ def analyze_video(
         "mean_confidence": round(float(np.mean(all_confs)), 4) if all_confs else None,
         "annotated_video_path": save_annotated_path,
     }
+
+
+def _alert_trajectory(alert, track_log, pad_frames):
+    """Khung bao của một cá thể quanh đợt cảnh báo (gồm các track id đã gộp), mỗi khung hình một mẫu."""
+    low, high = alert["start_frame"] - pad_frames, alert["end_frame"] + pad_frames
+    best = {}
+    for tid in alert.get("merged_track_ids", [alert["track_id"]]):
+        for entry in track_log.get(tid, []):
+            if not low <= entry["f"] <= high:
+                continue
+            x1, y1, x2, y2 = entry["box"]
+            dist = 0.0
+            if alert.get("cx") is not None:
+                dist = float(np.hypot((x1 + x2) / 2 - alert["cx"], (y1 + y2) / 2 - alert["cy"]))
+            if entry["f"] not in best or dist < best[entry["f"]][0]:
+                best[entry["f"]] = (dist, entry)
+    return [best[f][1] for f in sorted(best)]
 
 
 def _make_alert(track_id, start_frame, end_frame, fps, boxes_list=None):

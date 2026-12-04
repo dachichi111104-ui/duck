@@ -16,6 +16,7 @@ from app.ai.ai_service import get_ai_service, AIAnalysisResult
 from app.ai.video_processor import extract_metadata, VideoMetadata
 from app.services.settings_service import SettingsService
 from app.services.evidence_service import frame_at
+from app.services.clip_service import save_clips
 from app.utils.logger import log_action, get_logger
 from app.config.constants import AlertStatus, AlertSeverity, AlertType, VetRecordStatus, AISessionStatus
 
@@ -151,6 +152,12 @@ class AIAnalysisService:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise
+
+        if result.clips:
+            try:
+                save_clips(ai_session.id, video_path, result.fps or metadata.fps or 25.0, result.clips)
+            except OSError as exc:  # thiếu quỹ đạo chỉ làm clip kém chi tiết, phiên vẫn hợp lệ
+                logger.warning("Không lưu được dữ liệu phát lại clip phiên %s: %s", ai_session.id, exc)
 
         log_action(actor, "AI_ANALYZE_VIDEO", metadata.file_name)
         return ai_session

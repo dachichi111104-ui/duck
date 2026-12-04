@@ -65,6 +65,9 @@ class AIAnalysisResult:
     alerts: list[AIAlertResult] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
     message: str = ""
+    # Quỹ đạo từng cá thể bị cảnh báo để phát lại clip (xem app/services/clip_service.py)
+    clips: list[dict] = field(default_factory=list)
+    fps: float = 0.0
 
 
 class AIServiceBase(abc.ABC):
@@ -213,6 +216,12 @@ def _patch_torchvision_nms():
         pass
 
 
+def _operating_confidence() -> float:
+    """Ngưỡng tin cậy người dùng đặt trong Cài đặt: dùng chung cho xem trực tiếp và phiên được lưu."""
+    from app.services.settings_service import SettingsService
+    return SettingsService().load()["ai_confidence"]
+
+
 class RealAIService(AIServiceBase):
     """
     Real AI Service integration for Ultralytics YOLOv8 + Duck Behavior & Inverted Detection.
@@ -259,6 +268,7 @@ class RealAIService(AIServiceBase):
                 model_path=self.weights_path,
                 save_annotated_path=out_annotated,
                 sample_fps=5.0,
+                conf=_operating_confidence(),
                 tracker=str(Path(__file__).resolve().parents[2] / "duckai_package" / "configs" / "duck_botsort.yaml"),
             )
         except Exception as exc:
@@ -280,6 +290,7 @@ class RealAIService(AIServiceBase):
         duration_sec = raw_res.get("duration_sec", 10.0)
 
         alerted_track_ids = set()
+        clips: list[dict] = []
         for idx, alt in enumerate(raw_alerts):
             t_id = alt.get("track_id", idx + 1)
             ind_idx = alt.get("individual_index", idx + 1)
@@ -304,10 +315,20 @@ class RealAIService(AIServiceBase):
                 behavior_detail=f"Cá thể #{ind_idx}: Phát hiện dấu hiệu LẬT NGỬA / bất động bất thường kéo dài {dur}s (từ {s_sec}s đến {e_sec}s){sub_info}",
             ))
 
+            clips.append({
+                "track_id": t_id, "individual": ind_idx, "start_sec": s_sec, "end_sec": e_sec,
+                "frames": alt.get("trajectory", []),
+            })
+            box = None
+            if alt.get("cx") is not None:
+                box = (round(alt["cx"] - alt["w"] / 2, 1), round(alt["cy"] - alt["h"] / 2, 1),
+                       round(alt["w"], 1), round(alt["h"], 1))
+
             detections.append(AIDetection(
                 track_id=t_id,
                 timestamp=s_sec,
                 frame_idx=s_frame,
+                bbox=box,
                 confidence=alt.get("confidence"),
                 behavior_label="Hành vi bất thường",
                 health_status="Bất thường",
@@ -347,6 +368,8 @@ class RealAIService(AIServiceBase):
             tracks=tracks,
             detections=detections,
             alerts=alerts,
+            clips=clips,
+            fps=float(raw_res.get("fps") or 0.0),
             summary={
                 "duration_sec": duration_sec,
                 "total_individuals": total_count,
@@ -371,7 +394,7 @@ class RealAIService(AIServiceBase):
 
         _patch_torchvision_nms()
         model = YOLO(self.weights_path)
-        results = model(image_path, conf=0.30, verbose=False)[0]
+        results = model(image_path, conf=_operating_confidence(), verbose=False)[0]
 
         img = cv2.imread(image_path)
         h, w = img.shape[:2] if img is not None else (480, 640)

@@ -7,7 +7,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
-    QDialogButtonBox, QFrame, QHeaderView,
+    QDialogButtonBox, QFrame, QHeaderView, QMessageBox,
 )
 
 from app.database.connection import session_scope
@@ -16,6 +16,8 @@ from app.config.constants import AISessionStatus
 from app.ui.components.table_helpers import build_table, set_row, fit_table_height
 from app.ui.components.status_badge import StatusBadge
 from app.ui.components.icons import get_icon
+from app.services.clip_service import load_clip
+from app.ui.ai_monitoring.clip_replay_dialog import ClipReplayDialog
 
 
 class TrackDetailDialog(QDialog):
@@ -30,10 +32,12 @@ class TrackDetailDialog(QDialog):
     - Veterinary Recommendation (Khuyến nghị thú y)
     """
 
-    def __init__(self, session_id: int | None = None, session_result=None, parent=None):
+    def __init__(self, session_id: int | None = None, session_result=None, parent=None, current_user=None):
         super().__init__(parent)
         self.session_id = session_id
         self.session_result = session_result
+        self.current_user = current_user
+        self._row_tracks: list[int] = []
 
         self.setWindowTitle("Báo cáo Chi tiết Chẩn đoán theo Từng Cá thể (Individual Track Diagnosis)")
         self.resize(880, 450)
@@ -79,6 +83,14 @@ class TrackDetailDialog(QDialog):
 
         # Footer Buttons
         btns = QHBoxLayout()
+        self.table.itemDoubleClicked.connect(lambda item: self.replay_row(item.row()))
+        self.replay_btn = QPushButton(" Xem lại clip cá thể")
+        self.replay_btn.setIcon(get_icon("fa5s.play-circle", color="#FFFFFF"))
+        self.replay_btn.setFixedHeight(30)
+        self.replay_btn.setToolTip("Chọn một cá thể bị cảnh báo (hoặc bấm đúp vào dòng) để phát lại đoạn video")
+        self.replay_btn.clicked.connect(lambda: self.replay_row(self.table.currentRow()))
+        self.replay_btn.setEnabled(bool(self._row_tracks))
+        btns.addWidget(self.replay_btn)
         btns.addStretch()
         close_btn = QPushButton("Đóng cửa sổ")
         close_btn.setIcon(get_icon("fa5s.times", color="#4E5D52"))
@@ -94,12 +106,30 @@ class TrackDetailDialog(QDialog):
         self.table.setRowCount(len(rows))
         for row_idx, values in enumerate(rows):
             set_row(self.table, row_idx, values)
+            self.table.item(row_idx, 0).setData(Qt.ItemDataRole.UserRole, self._row_tracks[row_idx])
+        if rows:
+            self.table.selectRow(0)
         self.note_label.setText(note)
 
         for column, width in enumerate((150, 210, 150, 130, 110)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setStretchLastSection(True)
         fit_table_height(self.table, max_rows=10)
+
+    def build_replay(self, row: int):
+        """Hộp thoại phát lại clip của dòng ``row`` (None nếu không có dữ liệu)."""
+        item = self.table.item(row, 0) if row >= 0 else None
+        if item is None:
+            return None
+        clip = load_clip(self.session_id, item.data(Qt.ItemDataRole.UserRole))
+        return ClipReplayDialog(clip, self.current_user, parent=self) if clip else None
+
+    def replay_row(self, row: int) -> None:
+        dialog = self.build_replay(row)
+        if dialog is None:
+            QMessageBox.information(self, "Xem lại clip", "Hãy chọn một cá thể trong bảng.")
+            return
+        dialog.exec()
 
     def _collect_rows(self) -> tuple[list[list[str]], str]:
         """Mỗi cá thể một dòng, lấy từ kết quả phân tích đã lưu. Không có dữ liệu thì để trống."""
@@ -120,7 +150,9 @@ class TrackDetailDialog(QDialog):
                 by_track.setdefault(r.track_id if r.track_id is not None else r.id, []).append(r)
 
             rows = []
+            self._row_tracks = []
             for tid, items in sorted(by_track.items()):
+                self._row_tracks.append(tid)
                 matched = [a for a in alerts if a.track_id == tid]
                 abnormal = bool(matched) or any(
                     d.health_status in ("Bất thường", "Có bệnh") for d in items)

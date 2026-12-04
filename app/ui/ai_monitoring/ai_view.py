@@ -18,7 +18,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QTimer, QSize, QUrl, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap, QFont, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget,
+    QAbstractItemView, QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget,
     QFileDialog, QFrame, QMessageBox, QGridLayout, QComboBox, QScrollArea,
     QSizePolicy, QSlider, QHeaderView, QTableWidget, QTableWidgetItem,
     QStackedWidget, QCheckBox
@@ -36,6 +36,8 @@ from app.ui.components.icons import get_icon
 from app.ui.ai_monitoring.webcam_dialog import WebcamRecorderDialog
 from app.ui.ai_monitoring.multi_barn_widget import MultiBarnSimulationWidget
 from app.ui.ai_monitoring.track_detail_dialog import TrackDetailDialog
+from app.ui.ai_monitoring.clip_replay_dialog import ClipReplayDialog
+from app.services.clip_service import Clip, describe_signals, mark_inside
 from app.ai.live_detector import DuckCVDetector
 from app.services.settings_service import SettingsService
 from app.services.pdf_report_service import PdfReportService
@@ -89,6 +91,8 @@ class AIMonitoringView(QWidget):
             suspect_sec=1.0,
             alert_sec=2.5
         )
+
+        self._live_log: dict[int, dict[int, dict]] = {}  # track_id -> khung -> mẫu, để phát lại clip
 
         # Trạng thái Âm thanh cảnh báo & Lưu bằng chứng & Bộ lọc
         self.sound_alert_enabled: bool = True
@@ -658,10 +662,15 @@ class AIMonitoringView(QWidget):
         tc_layout.addLayout(tbl_title_box)
 
         self.table_tracks = QTableWidget()
-        self.table_tracks.setColumnCount(6)
+        self.table_tracks.setColumnCount(7)
         self.table_tracks.setHorizontalHeaderLabels([
-            "Mã Cá Thể", "Chẩn Đoán Sức Khỏe", "Độ Tin Cậy", "Thời Gian Ngửa", "Tỷ Lệ Dang Chân", "Tọa Độ Tâm (X, Y)"
+            "Mã Cá Thể", "Chẩn Đoán Sức Khỏe", "Tín Hiệu Lật (1-5)", "Độ Tin Cậy", "Thời Gian Ngửa",
+            "Tỷ Lệ Dang Chân", "Tọa Độ Tâm (X, Y)"
         ])
+        self.table_tracks.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_tracks.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_tracks.setToolTip("Bấm đúp vào một cá thể để tạm dừng và phát lại clip kèm 5 tín hiệu")
+        self.table_tracks.itemDoubleClicked.connect(lambda item: self._replay_live_row(item.row()))
         header_view = self.table_tracks.horizontalHeader()
         header_view.setMinimumSectionSize(95)
         header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
@@ -670,14 +679,16 @@ class AIMonitoringView(QWidget):
         header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         header_view.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         header_view.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        header_view.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
 
         # Cài đặt độ rộng chuẩn từng cột: "Chẩn Đoán Sức Khỏe" rộng 175px tuyệt đối không bao giờ bị đè chữ
         self.table_tracks.setColumnWidth(0, 85)   # Mã Cá Thể
         self.table_tracks.setColumnWidth(1, 175)  # Chẩn Đoán Sức Khỏe
-        self.table_tracks.setColumnWidth(2, 95)   # Độ Tin Cậy
-        self.table_tracks.setColumnWidth(3, 115)  # Thời Gian Ngửa
-        self.table_tracks.setColumnWidth(4, 125)  # Tỷ Lệ Dang Chân
-        self.table_tracks.setColumnWidth(5, 125)  # Tọa Độ Tâm (X, Y)
+        self.table_tracks.setColumnWidth(2, 230)  # Tín Hiệu Lật
+        self.table_tracks.setColumnWidth(3, 95)   # Độ Tin Cậy
+        self.table_tracks.setColumnWidth(4, 115)  # Thời Gian Ngửa
+        self.table_tracks.setColumnWidth(5, 125)  # Tỷ Lệ Dang Chân
+        self.table_tracks.setColumnWidth(6, 125)  # Tọa Độ Tâm (X, Y)
 
         self.table_tracks.verticalHeader().setVisible(False)
         self.table_tracks.setAlternatingRowColors(True)
@@ -787,7 +798,7 @@ class AIMonitoringView(QWidget):
 
         self.input_frame_idx = 0
         self.ai_frame_idx = 0
-        self.detector.reset()
+        self._reset_detector()
         self.auto_saved_first_alert = False  # video mới: cho phép tự lưu ảnh bằng chứng lần cảnh báo đầu tiên
         self.last_stats = {}
         self.current_ai_frame = None
@@ -1022,7 +1033,7 @@ class AIMonitoringView(QWidget):
         self.btn_ai_play.setStyleSheet("background-color: #16A34A; color: #FFFFFF; font-size: 11px; font-weight: 700; border-radius: 6px; padding: 5px;")
         self.ai_frame_idx = 0
         self.slider_ai_time.setValue(0)
-        self.detector.reset()
+        self._reset_detector()
         if self.ai_cap and self.ai_cap.isOpened():
             self.ai_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             if self.stack_output.currentIndex() == 1:
@@ -1036,7 +1047,7 @@ class AIMonitoringView(QWidget):
             self.stack_output.setCurrentIndex(1)  # đã đúng khung: phân tích lại sẽ cộng dồn thời gian
             return
         if abs(self.input_frame_idx - self.ai_frame_idx) > 1:
-            self.detector.reset()  # nhảy khung: bộ đếm/tracker cũ không còn hợp lệ
+            self._reset_detector()  # nhảy khung: bộ đếm/tracker cũ không còn hợp lệ
         self.ai_frame_idx = self.input_frame_idx
         self.ai_cap.set(cv2.CAP_PROP_POS_FRAMES, self.ai_frame_idx)
         self.slider_ai_time.setValue(self.ai_frame_idx)
@@ -1047,7 +1058,7 @@ class AIMonitoringView(QWidget):
     def _on_ai_seek_moved(self, value: int):
         if not self.ai_cap or not self.ai_cap.isOpened():
             return
-        self.detector.reset()  # tua video: xóa tracker và bộ đếm thời gian để không cộng dồn sai
+        self._reset_detector()  # tua video: xóa tracker và bộ đếm thời gian để không cộng dồn sai
         self.ai_frame_idx = value
         self.ai_cap.set(cv2.CAP_PROP_POS_FRAMES, value)
         self.stack_output.setCurrentIndex(1)
@@ -1075,7 +1086,7 @@ class AIMonitoringView(QWidget):
         if not ret:
             self.ai_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             self.ai_frame_idx = 0
-            self.detector.reset()
+            self._reset_detector()
             ret, frame = self.ai_cap.read()
             if not ret:
                 self._stop_ai_video()
@@ -1118,6 +1129,7 @@ class AIMonitoringView(QWidget):
 
         self.current_ai_frame = out_frame
         self.last_stats = stats
+        self._log_live_tracks(stats.get("tracks", []))
 
         # Chỉ ALERT (>= 2.5s) mới báo đỏ, phát âm báo, lưu bằng chứng và gợi ý hồ sơ thú y
         if alert_cnt:
@@ -1213,8 +1225,7 @@ class AIMonitoringView(QWidget):
             it_id.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
 
             it_status = QTableWidgetItem(tr["status"])
-            _reasons = {"y_rule": "chân cao hơn thân", "span": "2 chân dang rộng", "flank": "2 chân dang 2 bên thân", "overlap": "chân đè lên thân", "protrude": "chân lòi ra hai bên thân"}
-            _why = ", ".join(_reasons.get(r.split("(")[0], r) for r in tr.get("flip_reason", "").split("+") if r)
+            _why = describe_signals(tr.get("flip_reason"))
             it_status.setToolTip(f"Dấu hiệu hình học khung này: {_why}" if _why else "Chưa thấy dấu hiệu lật ngửa ở khung này")
             if tr["level"] == "ALERT":
                 it_status.setForeground(QColor("#DC2626"))
@@ -1241,12 +1252,59 @@ class AIMonitoringView(QWidget):
             it_center = QTableWidgetItem(f"({tr['cx']}, {tr['cy']})")
             it_center.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
+            signals = describe_signals(tr.get("flip_reason"))
+            it_signal = QTableWidgetItem(signals or "—")
+            it_signal.setToolTip(signals or "Khung này không có tín hiệu lật")
+            if signals:
+                it_signal.setForeground(QColor("#B91C1C"))
+            it_id.setData(Qt.ItemDataRole.UserRole, tr["track_id"])
+
             self.table_tracks.setItem(row, 0, it_id)
             self.table_tracks.setItem(row, 1, it_status)
-            self.table_tracks.setItem(row, 2, it_conf)
-            self.table_tracks.setItem(row, 3, it_inv)
-            self.table_tracks.setItem(row, 4, it_span)
-            self.table_tracks.setItem(row, 5, it_center)
+            self.table_tracks.setItem(row, 2, it_signal)
+            self.table_tracks.setItem(row, 3, it_conf)
+            self.table_tracks.setItem(row, 4, it_inv)
+            self.table_tracks.setItem(row, 5, it_span)
+            self.table_tracks.setItem(row, 6, it_center)
+
+    # ==================== PHÁT LẠI CLIP TỪ GIÁM SÁT TRỰC TIẾP ====================
+
+    def _reset_detector(self) -> None:
+        """Xóa tracker, bộ đếm thời gian và nhật ký khung (Track ID sẽ được cấp lại)."""
+        self.detector.reset()
+        self._live_log.clear()
+
+    def _log_live_tracks(self, tracks: list[dict]) -> None:
+        for tr in tracks:
+            if tr["track_id"] >= 0:
+                self._live_log.setdefault(tr["track_id"], {})[self.ai_frame_idx] = {
+                    "f": self.ai_frame_idx, "box": tr["box"], "reason": tr["flip_reason"],
+                    "orient": tr["orientation"], "legs": tr["legs"], "level": tr["level"],
+                }
+
+    def _build_live_clip(self, track_id: int):
+        """Clip của một Track ID đang giám sát: đợt Cam/Đỏ nếu có, nếu không thì toàn bộ thời gian đã theo dõi."""
+        log = self._live_log.get(track_id)
+        if not log or not self._selected_video_path:
+            return None
+        frames = [dict(log[f]) for f in sorted(log)]
+        risky = [e["f"] for e in frames if e["level"] in ("ALERT", "SUSPECT")]
+        span = risky or [e["f"] for e in frames]
+        clip = Clip(video_path=self._selected_video_path, track_id=track_id, frames=frames,
+                    start_sec=span[0] / self.fps, end_sec=span[-1] / self.fps,
+                    max_gap=max(2, int(self.fps * 0.5)))
+        return mark_inside(clip, self.fps)
+
+    def _replay_live_row(self, row: int) -> None:
+        item = self.table_tracks.item(row, 0)
+        if item is None:
+            return
+        clip = self._build_live_clip(item.data(Qt.ItemDataRole.UserRole))
+        if clip is None:
+            return
+        if self.ai_is_playing:
+            self._pause_ai_video()
+        ClipReplayDialog(clip, self.current_user, parent=self).exec()
 
     def _play_alert_sound(self):
         """Phát âm thanh cảnh báo ngắn (Bíp Bíp) bằng winsound hoặc QApplication.beep."""
@@ -1485,7 +1543,8 @@ class AIMonitoringView(QWidget):
         sess_id, _ = self._get_selected_history_session()
         if not sess_id:
             return
-        dlg = TrackDetailDialog(session_id=sess_id, session_result=None, parent=self)
+        dlg = TrackDetailDialog(session_id=sess_id, session_result=None, parent=self,
+                                current_user=self.current_user)
         dlg.exec()
 
     def _refresh_history(self) -> None:
@@ -1543,7 +1602,7 @@ class AIMonitoringView(QWidget):
         mc_layout.addWidget(make_kpi("Độ chính xác Object (mAP@0.50)", "75.2% ± 0.9%", "Benchmark 3 seeds (Kaggle T4)", "#15803D"), 1)
         mc_layout.addWidget(make_kpi("Độ nhạy bắt thân vịt (Recall)", "75.0% ± 1.8%", "130/173 hộp thân tập Test", "#0284C7"), 1)
         mc_layout.addWidget(make_kpi("Độ chuẩn xác chân (Precision)", "78.1% ± 6.1%", "Định vị chân dang cao", "#D97706"), 1)
-        mc_layout.addWidget(make_kpi("Độ nhạy phát hiện lật ngửa", "100.0%", "Bắt trọn ca bệnh (TP=1, FN=0)", "#DC2626"), 1)
+        mc_layout.addWidget(make_kpi("Clip bất thường phát hiện được", "1 / 2", "Bỏ sót ca khó; mới thử 3 clip", "#DC2626"), 1)
         layout.addWidget(metric_card)
 
         # 2. KHU VỰC 2 MA TRẬN NHẦM LẪN SONG SONG
@@ -1639,7 +1698,7 @@ class AIMonitoringView(QWidget):
         cm2_layout.setContentsMargins(12, 10, 12, 10)
         cm2_layout.setSpacing(8)
 
-        cm2_hdr = QLabel("<b>2. Ma trận Nhầm lẫn: Chẩn đoán Bệnh Lật Ngửa (Mức Video / Đàn - kiểm thử nội bộ, cỡ mẫu nhỏ)</b>")
+        cm2_hdr = QLabel("<b>2. Ma trận Nhầm lẫn: Phát hiện Bất thường (Mức Video, giám sát trực tiếp - 3 clip thực tế)</b>")
         cm2_hdr.setStyleSheet("font-size: 11px; color: #0F5132;")
         cm2_layout.addWidget(cm2_hdr)
 
@@ -1661,7 +1720,7 @@ class AIMonitoringView(QWidget):
         h_p_abn.setStyleSheet("font-size: 10px; font-weight: 700; color: #991B1B; background: #FEE2E2; border-radius: 4px; padding: 4px;")
         grid2.addWidget(h_p_abn, 0, 2)
 
-        lbl_a_norm = QLabel("<b>Thực tế:<br>Bình thường (8)</b>")
+        lbl_a_norm = QLabel("<b>Thực tế:<br>Bình thường (1)</b>")
         lbl_a_norm.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_a_norm.setStyleSheet("font-size: 10px; background: #DCFCE7; border-radius: 4px; padding: 4px;")
         grid2.addWidget(lbl_a_norm, 1, 0)
@@ -1672,8 +1731,8 @@ class AIMonitoringView(QWidget):
         tn_lay = QVBoxLayout(tn_cell)
         tn_lay.setContentsMargins(2, 2, 2, 2)
         tn_lay.setSpacing(1)
-        tn_lay.addWidget(QLabel("<b style='color:#166534; font-size:13px;'>TN = 8 video</b>"))
-        tn_lay.addWidget(QLabel("<span style='font-size:9px; color:#15803D;'>Âm tính thật (100% video khỏe)</span>"))
+        tn_lay.addWidget(QLabel("<b style='color:#166534; font-size:13px;'>TN = 1 video</b>"))
+        tn_lay.addWidget(QLabel("<span style='font-size:9px; color:#15803D;'>Clip bình thường, 75 giây</span>"))
         grid2.addWidget(tn_cell, 1, 1)
 
         # FP
@@ -1682,11 +1741,11 @@ class AIMonitoringView(QWidget):
         fp_lay = QVBoxLayout(fp_cell)
         fp_lay.setContentsMargins(2, 2, 2, 2)
         fp_lay.setSpacing(1)
-        fp_lay.addWidget(QLabel("<b style='color:#92400E; font-size:13px;'>FP = 0</b>"))
-        fp_lay.addWidget(QLabel("<span style='font-size:9px; color:#B45309;'>Báo động giả = 0%</span>"))
+        fp_lay.addWidget(QLabel("<b style='color:#92400E; font-size:13px;'>FP = 0 video</b>"))
+        fp_lay.addWidget(QLabel("<span style='font-size:9px; color:#B45309;'>Lưu phiên 5 FPS: 1 đợt giả</span>"))
         grid2.addWidget(fp_cell, 1, 2)
 
-        lbl_a_abn = QLabel("<b>Thực tế:<br>Lật ngửa (1)</b>")
+        lbl_a_abn = QLabel("<b>Thực tế:<br>Bất thường (2)</b>")
         lbl_a_abn.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_a_abn.setStyleSheet("font-size: 10px; background: #FEE2E2; border-radius: 4px; padding: 4px;")
         grid2.addWidget(lbl_a_abn, 2, 0)
@@ -1697,8 +1756,8 @@ class AIMonitoringView(QWidget):
         fn_lay = QVBoxLayout(fn_cell)
         fn_lay.setContentsMargins(2, 2, 2, 2)
         fn_lay.setSpacing(1)
-        fn_lay.addWidget(QLabel("<b style='color:#64748B; font-size:13px;'>FN = 0</b>"))
-        fn_lay.addWidget(QLabel("<span style='font-size:9px; color:#64748B;'>Không bỏ sót ca bệnh</span>"))
+        fn_lay.addWidget(QLabel("<b style='color:#64748B; font-size:13px;'>FN = 1 video</b>"))
+        fn_lay.addWidget(QLabel("<span style='font-size:9px; color:#64748B;'>Ca khó: ngoẹo cổ, lăn người</span>"))
         grid2.addWidget(fn_cell, 2, 1)
 
         # TP
@@ -1707,13 +1766,13 @@ class AIMonitoringView(QWidget):
         tp_lay = QVBoxLayout(tp_cell)
         tp_lay.setContentsMargins(2, 2, 2, 2)
         tp_lay.setSpacing(1)
-        tp_lay.addWidget(QLabel("<b style='color:#991B1B; font-size:13px;'>TP = 1 video (12 đoạn)</b>"))
-        tp_lay.addWidget(QLabel("<span style='font-size:9px; color:#B91C1C;'>Phát hiện chuẩn xác video 5.mp4</span>"))
+        tp_lay.addWidget(QLabel("<b style='color:#991B1B; font-size:13px;'>TP = 1 video</b>"))
+        tp_lay.addWidget(QLabel("<span style='font-size:9px; color:#B91C1C;'>Clip vịt con nằm ngửa, dang chân</span>"))
         grid2.addWidget(tp_cell, 2, 2)
 
         cm2_layout.addLayout(grid2)
 
-        sub2 = QLabel("<i>*Ghi chú: Video 3 (ngửa đầu rỉa lông) nằm ngoài phạm vi lật ngửa nên không phát cảnh báo, đúng thiết kế quy tắc.</i>")
+        sub2 = QLabel("<i>*Ghi chú: Nhãn đúng/sai xác định bằng quan sát video; 3 clip chưa đủ để kết luận độ chính xác tổng quát.</i>")
         sub2.setWordWrap(True)
         sub2.setStyleSheet("font-size: 10px; color: #64748B;")
         cm2_layout.addWidget(sub2)
@@ -1744,8 +1803,8 @@ class AIMonitoringView(QWidget):
         report_rows = [
             ["YOLOv8n: Lớp than (Thân vịt)", "Test Set (173 nhãn)", "74.5% ± 4.7%", "75.0% ± 1.8%", "mAP50 = 77.5% ± 3.0%", "4.7 ms / frame", "Đạt yêu cầu nhận diện thân vịt"],
             ["YOLOv8n: Lớp chan (Chân vịt)", "Test Set (79 nhãn)", "78.1% ± 6.1%", "68.7% ± 5.0%", "mAP50 = 72.8% ± 1.4%", "4.7 ms / frame", "Đạt chuẩn định vị chân dang cao"],
-            ["YOLOv8n: Trung bình toàn mô hình", "Test Set (252 nhãn)", "76.3% ± 4.2%", "71.8% ± 3.3%", "mAP50 = 75.2% ± 0.9%", "10.3 ms (Tổng pipeline)", "Đạt chuẩn công bố khoa học (3 seeds)"],
-            ["Pipeline: Phát hiện Vịt Lật Ngửa", "3 kịch bản video thực tế (Bảng 3.27)", "Báo động giả 0.0%", "Độ chính xác 95.8% - 100%", "Case 1/2/3: 100% / 95.8% / 98.2%", "19 - 28 FPS", "Khả quan; cỡ mẫu nhỏ, chưa kiểm chứng độc lập"],
+            ["YOLOv8n: Trung bình toàn mô hình", "Test Set (252 nhãn)", "76.3% ± 4.2%", "71.8% ± 3.3%", "mAP50 = 75.2% ± 0.9%", "10.3 ms (YOLO, GPU T4)", "Trung bình ± độ lệch chuẩn của 3 seed"],
+            ["Pipeline: Phát hiện Vịt Lật Ngửa", "3 clip: bình thường, bất thường, ca khó", "Báo giả: trực tiếp 0, lưu phiên 1", "Phát hiện 1/2 clip bất thường", "Chưa tính (thiếu nhãn khung)", "5.8 - 12.4 FPS (CPU i5)", "Còn bỏ sót ca khó; mẫu rất nhỏ"],
         ]
         self.matrix_table.setRowCount(len(report_rows))
         for r_idx, r_data in enumerate(report_rows):
@@ -1764,7 +1823,8 @@ class AIMonitoringView(QWidget):
         dlg = TrackDetailDialog(
             session_id=session_id,
             session_result=getattr(self, "_current_session_result", None),
-            parent=self
+            parent=self,
+            current_user=self.current_user,
         )
         dlg.exec()
 

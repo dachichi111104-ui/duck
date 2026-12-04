@@ -64,6 +64,15 @@ class CameraWorker(QThread):
         self._repo = CameraRepository()
 
     def run(self):
+        try:
+            self._stream_loop()
+        finally:
+            # Giải phóng ngay trên luồng đang đọc: release() từ luồng khác khi đang read() gây sập ứng dụng
+            for r in self._readers.values():
+                r.release()
+            self._readers.clear()
+
+    def _stream_loop(self):
         frame_width = 640
         frame_height = 360
         cameras: list = []
@@ -87,6 +96,8 @@ class CameraWorker(QThread):
                 continue
 
             for cam in cameras:
+                if not self.running:
+                    break
                 code = cam.code
                 if cam.status in ("OFFLINE", "STOPPED") or code in self.ai_codes:
                     continue
@@ -138,18 +149,17 @@ class CameraWorker(QThread):
             sleep_time = max(1.0 / 24.0 - elapsed, 0.005)
             time.sleep(sleep_time)
 
-    def stop(self):
+    def stop(self) -> bool:
+        """Yêu cầu dừng; trả về True khi luồng đã kết thúc."""
         self.running = False
-        for r in self._readers.values():
-            r.release()
-        self._readers.clear()
-        self.wait(1000)
+        return self.wait(3000)
 
 
 class CameraService(QObject):
     """Camera service for DB operations and stream worker management."""
 
     _instance = None
+    _retired: list[CameraWorker] = []  # luồng chưa kịp dừng: giữ tham chiếu để Qt không hủy giữa chừng
 
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
@@ -189,7 +199,8 @@ class CameraService(QObject):
 
     def stop_worker(self):
         if self.worker:
-            self.worker.stop()
+            if not self.worker.stop():
+                self._retired.append(self.worker)
             self.worker = None
 
     def get_cameras(self) -> list[Camera]:

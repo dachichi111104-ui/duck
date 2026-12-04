@@ -100,7 +100,10 @@ class AuthService:
                 role_name=user.role.name if user.role else Roles.STAFF,
             )
 
-        TokenManager().save_credentials(username, web_password)
+        tokens = TokenManager()
+        if not api_data:
+            tokens.clear_tokens()  # không dùng lại token của phiên/tài khoản trước
+        tokens.save_credentials(username, web_password)
         log_action(current.username, "LOGIN", mode)
         return current
 
